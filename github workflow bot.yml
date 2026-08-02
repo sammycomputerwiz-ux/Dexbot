@@ -1,0 +1,78 @@
+# .github/workflows/bot.yml
+#
+# Runs collection + one paper-trading cycle every 15 minutes on GitHub's
+# infrastructure. No computer required -- the repo IS the machine.
+#
+# State (registry, paper state, logs) is committed back to the repo, so the
+# data accumulates and you can read it from any browser.
+#
+# SETUP
+#   1. Create a repo (private is fine), upload all the .py files
+#   2. Save this file as .github/workflows/bot.yml
+#   3. Settings -> Actions -> General -> Workflow permissions
+#      -> "Read and write permissions" (needed to commit results back)
+#   4. Actions tab -> "DEX bot" -> Run workflow (test one run manually first)
+#
+# CAVEATS, honestly
+#   * Scheduled runs are best-effort. Under load GitHub delays them, sometimes
+#     by 10-20 minutes. You will miss some snapshots. That costs sample size,
+#     not correctness.
+#   * Scheduled workflows are auto-disabled after 60 days without repo
+#     activity. Irrelevant over a 9-day run.
+#   * Free tier gives 2,000 minutes/month on private repos, unlimited on
+#     public. Each run here takes ~1-2 min, so ~96 runs/day is roughly
+#     100-200 min/day -- you will exceed 2,000/month on a private repo in
+#     under two weeks. Either use a public repo (no secrets in it -- there
+#     are none here, no keys or wallets) or drop to every 30 minutes.
+
+name: DEX bot
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:        # lets you trigger manually from the Actions tab
+
+concurrency:
+  group: dex-bot            # never let two runs write state simultaneously
+  cancel-in-progress: false
+
+jobs:
+  cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: pip install pandas numpy
+
+      - name: Collect new pools
+        run: python newpool_sampler.py --collect --network base
+        continue-on-error: true
+
+      - name: Paper trading cycle
+        run: python paper_trader.py --network base --capital 400 --once
+        continue-on-error: true
+
+      - name: Report
+        run: python paper_trader.py --network base --report
+        continue-on-error: true
+
+      - name: Commit results
+        run: |
+          git config user.name  "dex-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -A registry_*.csv paper_state_*.json paper_*.jsonl 2>/dev/null || true
+          if git diff --staged --quiet; then
+            echo "nothing changed"
+          else
+            git commit -m "cycle $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            # rebase in case a previous run pushed while we were working
+            git pull --rebase --autostash origin ${GITHUB_REF_NAME} || true
+            git push
+          fi
